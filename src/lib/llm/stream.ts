@@ -1,105 +1,113 @@
-import { streamText } from "ai";
-import type { LanguageModel } from "ai";
-import type { AgentRole, Phase } from "@/types";
-import { serializeEvent, type StreamEvent, type ErrorCode } from "@/lib/protocol";
+import { streamText, type LanguageModel } from "ai";
+import type { TurnRequest } from "@/types";
+import { serializeEvent, type StreamEvent } from "../protocol";
+import { classifyError, RequestError } from "../errors";
 
-/**
- * Call an agent with streaming, returning the AI SDK StreamTextResult.
- */
 export function callAgentStreaming(
   model: LanguageModel,
-  systemPrompt: string,
-  userPrompt: string,
-  maxOutputTokens: number = 2048,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  providerOptions?: any
+  system: string,
+  prompt: string,
+  abortSignal: AbortSignal,
 ) {
   return streamText({
     model,
-    system: systemPrompt,
-    messages: [{ role: "user", content: userPrompt }],
-    maxOutputTokens,
-    providerOptions,
-  });
+    system,
+    prompt,
+    maxOutputTokens: 2048,
+    abortSignal,
+    maxRetries: 0,
+    timeout: { totalMs: 55_000, chunkMs: 20_000 },
+    // Handle error parts ourselves. The SDK default logs raw provider errors.
+    onError: () => {},
+  }).fullStream;
 }
 
-/**
- * Convert an AI SDK streaming result into a Response with newline-delimited
- * JSON StreamEvents.
- */
-export function createStreamResponse(
-  agentRole: AgentRole,
-  round: number,
-  phase: Phase,
-  streamResult: ReturnType<typeof streamText>
-): Response {
-  let fullContent = "";
+type Part = { type: string; text?: string; error?: unknown; finishReason?: string };
 
-  const stream = new ReadableStream({
+async function* textChunks(parts: AsyncIterable<Part>, signal: AbortSignal) {
+  let complete = false;
+  for await (const part of parts) {
+    signal.throwIfAborted();
+    if (part.type === "error") throw part.error;
+    if (part.type === "abort") throw new RequestError("timeout");
+    if (part.type === "text-delta" && part.text) yield part.text;
+    if (part.type === "finish")
+      complete = !["error", "content-filter"].includes(part.finishReason ?? "");
+  }
+  signal.throwIfAborted();
+  if (!complete) throw new RequestError("provider_error");
+}
+
+export async function createStreamResponse(
+  { agentRole, round, phase }: TurnRequest,
+  parts: AsyncIterable<Part>,
+  {
+    signal,
+    cancel,
+    finish,
+  }: {
+    signal: AbortSignal;
+    cancel: () => void;
+    finish: (error?: RequestError) => void;
+  },
+) {
+  const chunks = textChunks(parts, signal);
+  // Wait for upstream acceptance before committing HTTP 200.
+  const first = await chunks.next();
+  if (first.done || first.value.length > 20_000) throw new RequestError("model_error");
+
+  const encoder = new TextEncoder();
+  const encode = (event: StreamEvent) => encoder.encode(serializeEvent(event));
+  let closed = false;
+  let fullContent = first.value;
+  let aborted: () => void;
+  const close = (
+    controller: ReadableStreamDefaultController<Uint8Array> | null,
+    error?: RequestError,
+  ) => {
+    if (closed) return;
+    closed = true;
+    signal.removeEventListener("abort", aborted);
+    try {
+      controller?.enqueue(encode(error ? error.event() : { type: "agent_done", fullContent }));
+      controller?.close();
+    } catch {
+      // The consumer may already have closed or errored the stream.
+      error ??= new RequestError("timeout");
+    } finally {
+      if (error) cancel();
+      finish(error);
+    }
+  };
+  const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const encoder = new TextEncoder();
-
-      // Emit agent_start
-      const startEvent: StreamEvent = {
-        type: "agent_start",
-        agentRole,
-        round,
-        phase,
-      };
-      controller.enqueue(encoder.encode(serializeEvent(startEvent)));
-
+      aborted = () => close(controller, new RequestError("timeout"));
+      signal.addEventListener("abort", aborted, { once: true });
+      if (signal.aborted) return aborted();
       try {
-        for await (const chunk of streamResult.textStream) {
-          fullContent += chunk;
-          const tokenEvent: StreamEvent = {
-            type: "token",
-            content: chunk,
-          };
-          controller.enqueue(encoder.encode(serializeEvent(tokenEvent)));
+        controller.enqueue(encode({ type: "agent_start", agentRole, round, phase }));
+        controller.enqueue(encode({ type: "token", content: first.value }));
+        for await (const content of chunks) {
+          if (closed) return;
+          fullContent += content;
+          if (fullContent.length > 20_000) throw new RequestError("model_error");
+          controller.enqueue(encode({ type: "token", content }));
         }
-
-        // Emit agent_done with full content
-        const doneEvent: StreamEvent = {
-          type: "agent_done",
-          fullContent,
-        };
-        controller.enqueue(encoder.encode(serializeEvent(doneEvent)));
-      } catch (err) {
-        const errorEvent: StreamEvent = {
-          type: "error",
-          code: classifyError(err),
-          message: err instanceof Error ? err.message : "Unknown error",
-        };
-        controller.enqueue(encoder.encode(serializeEvent(errorEvent)));
-      } finally {
-        controller.close();
+        close(controller, fullContent.trim() ? undefined : new RequestError("model_error"));
+      } catch (error) {
+        close(controller, classifyError(error));
       }
+    },
+    cancel() {
+      close(null, new RequestError("timeout"));
     },
   });
 
   return new Response(stream, {
     headers: {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "no-cache, no-store",
-      "Transfer-Encoding": "chunked",
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
     },
   });
-}
-
-function classifyError(err: unknown): ErrorCode {
-  if (!(err instanceof Error)) return "model_error";
-  const msg = err.message.toLowerCase();
-  if (msg.includes("401") || msg.includes("403") || msg.includes("invalid") && msg.includes("key")) {
-    return "invalid_api_key";
-  }
-  if (msg.includes("429") || msg.includes("rate")) {
-    return "rate_limited";
-  }
-  if (msg.includes("context") || msg.includes("too long") || msg.includes("token")) {
-    return "context_too_long";
-  }
-  if (msg.includes("timeout") || msg.includes("timed out")) {
-    return "timeout";
-  }
-  return "model_error";
 }

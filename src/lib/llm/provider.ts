@@ -1,68 +1,60 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { LanguageModel } from "ai";
+import { RequestError } from "../errors";
+import { guardBaseURL } from "../security/url-guard";
+import { provider, model } from "../validation/requests";
+import { defaultModels } from "./defaults";
 
-const DEFAULT_PROVIDER = process.env.LLM_PROVIDER ?? "anthropic";
-const DEFAULT_MODEL = process.env.LLM_MODEL ?? "claude-sonnet-4-6";
-
-/**
- * Resolve an AI SDK model instance from provider config.
- *
- * Priority: explicit params > env vars > defaults.
- */
-export function resolveModel(
-  provider?: string,
+export async function resolveModel(
+  name?: string,
   modelId?: string,
-  apiKey?: string,
-  baseURL?: string
-): LanguageModel {
-  const p = provider ?? DEFAULT_PROVIDER;
-  const m = modelId ?? DEFAULT_MODEL;
+  headerKey?: string,
+  baseURL?: string,
+  thinking?: boolean,
+): Promise<LanguageModel> {
+  const defaultProvider = process.env.LLM_PROVIDER || "anthropic";
+  const p = provider.safeParse(name ?? defaultProvider).data;
+  if (!p) throw new RequestError("invalid_request");
 
-  switch (p) {
-    case "anthropic": {
-      const client = createAnthropic({
-        apiKey: apiKey || process.env.ANTHROPIC_API_KEY,
-      });
-      return client(m);
-    }
-    case "openai": {
-      const client = createOpenAI({
-        apiKey: apiKey || process.env.OPENAI_API_KEY,
-      });
-      return client.chat(m);
-    }
-    case "custom": {
-      const url = baseURL || process.env.CUSTOM_BASE_URL;
-      if (!url) {
-        throw new Error("Custom provider requires baseURL");
-      }
-      const client = createOpenAI({
-        apiKey: apiKey || process.env.OPENAI_API_KEY || "not-needed",
-        baseURL: url,
-      });
-      return client.chat(m);
-    }
-    default:
-      throw new Error(`Unknown provider: ${p}`);
+  const defaultModel = (p === defaultProvider && process.env.LLM_MODEL) || defaultModels[p];
+  const id = modelId ?? defaultModel;
+  const key = headerKey?.trim();
+  if (!model.safeParse(id).success || (key && !/^[!-~]{1,2048}$/.test(key))) {
+    throw new RequestError("invalid_request");
   }
-}
+  if (p !== "custom" && (baseURL !== undefined || thinking !== undefined)) {
+    throw new RequestError("invalid_request");
+  }
 
-/**
- * Get the API key for a provider, preferring the explicit key over env.
- */
-export function resolveApiKey(
-  provider?: string,
-  headerKey?: string
-): string | undefined {
-  if (headerKey) return headerKey;
-  const p = provider ?? DEFAULT_PROVIDER;
-  switch (p) {
-    case "anthropic":
-      return process.env.ANTHROPIC_API_KEY;
-    case "openai":
-      return process.env.OPENAI_API_KEY;
-    default:
-      return undefined;
+  // No server credential is eligible for a client-selected custom destination,
+  // even if its URL happens to match the configured one.
+  const serverKey = {
+    anthropic: process.env.ANTHROPIC_API_KEY,
+    openai: process.env.OPENAI_API_KEY,
+    custom: baseURL === undefined ? process.env.CUSTOM_API_KEY : undefined,
+  }[p];
+  if (!key && serverKey) {
+    const allowed = process.env.ALLOWED_MODELS?.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!(allowed?.length ? allowed : [defaultModel]).includes(id)) {
+      throw new RequestError("invalid_request");
+    }
   }
+
+  const apiKey = key || serverKey;
+  if (p === "custom") {
+    const url = baseURL ?? process.env.CUSTOM_BASE_URL;
+    if (!url) throw new RequestError("invalid_url");
+    const target = await guardBaseURL(url, thinking);
+    if (!apiKey && !target.local) throw new RequestError("invalid_api_key");
+    return createOpenAI({
+      apiKey: apiKey || "not-needed",
+      baseURL: target.baseURL,
+      fetch: target.fetch,
+    }).chat(id);
+  }
+  if (!apiKey) throw new RequestError("invalid_api_key");
+  return p === "openai" ? createOpenAI({ apiKey }).chat(id) : createAnthropic({ apiKey })(id);
 }
