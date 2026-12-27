@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import type { StressTestReport, AgentMessage } from "@/types";
 
 interface ReportProps {
@@ -20,9 +20,14 @@ const STRENGTH_LABELS: Record<string, { label: string; color: string }> = {
 export function Report({ report, opinion, transcript, rounds }: ReportProps) {
   const strength = STRENGTH_LABELS[report.overallStrength] ?? STRENGTH_LABELS.moderate;
 
-  const copyAsMarkdown = useCallback(() => {
-    const md = formatAsMarkdown(report);
-    navigator.clipboard.writeText(md);
+  const [status, setStatus] = useState("");
+  const copyAsMarkdown = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(formatAsMarkdown(report));
+      setStatus("已复制");
+    } catch {
+      setStatus("复制失败，请检查剪贴板权限");
+    }
   }, [report]);
 
   const downloadJson = useCallback(() => {
@@ -34,27 +39,30 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
     const a = document.createElement("a");
     a.href = url;
     a.download = `lol-argument-${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    document.body.appendChild(a);
+    try {
+      a.click();
+    } finally {
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   }, [opinion, rounds, transcript, report]);
 
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="text-center">
-        <h2 className="text-2xl font-bold text-neutral-100">
-          观点压力测试报告
-        </h2>
-        <div className={`inline-block mt-3 px-4 py-1.5 rounded-full border text-sm font-medium ${strength.color}`}>
+        <h2 className="text-2xl font-bold text-neutral-100">观点压力测试报告</h2>
+        <div
+          className={`inline-block mt-3 px-4 py-1.5 rounded-full border text-sm font-medium ${strength.color}`}
+        >
           总体强度：{strength.label}
         </div>
       </div>
 
       {/* Original Opinion */}
       <section>
-        <h3 className="text-sm font-medium text-neutral-400 mb-2">
-          原始观点
-        </h3>
+        <h3 className="text-sm font-medium text-neutral-400 mb-2">原始观点</h3>
         <blockquote className="border-l-2 border-neutral-700 pl-4 text-neutral-300 italic">
           {report.originalOpinion}
         </blockquote>
@@ -62,9 +70,7 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
 
       {/* Build Summary */}
       <section>
-        <h3 className="text-sm font-medium text-amber-500 mb-2">
-          核心论证（构建阶段）
-        </h3>
+        <h3 className="text-sm font-medium text-amber-500 mb-2">核心论证（构建阶段）</h3>
         <p className="text-sm text-neutral-300 whitespace-pre-wrap leading-relaxed">
           {report.buildSummary}
         </p>
@@ -72,9 +78,7 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
 
       {/* Demolish Summary */}
       <section>
-        <h3 className="text-sm font-medium text-red-500 mb-2">
-          核心攻击（反驳阶段）
-        </h3>
+        <h3 className="text-sm font-medium text-red-500 mb-2">核心攻击（反驳阶段）</h3>
         <p className="text-sm text-neutral-300 whitespace-pre-wrap leading-relaxed">
           {report.demolishSummary}
         </p>
@@ -82,9 +86,7 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
 
       {/* Survival Assessment */}
       <section>
-        <h3 className="text-sm font-medium text-neutral-400 mb-3">
-          存活评估
-        </h3>
+        <h3 className="text-sm font-medium text-neutral-400 mb-3">存活评估</h3>
         <div className="space-y-2">
           {report.survivalAssessment.map((item, i) => (
             <div
@@ -96,16 +98,10 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
               }`}
             >
               <div className="flex items-start gap-2">
-                <span className="text-base mt-0.5">
-                  {item.survived ? "✅" : "❌"}
-                </span>
+                <span className="text-base mt-0.5">{item.survived ? "✅" : "❌"}</span>
                 <div>
-                  <div className="text-sm font-medium text-neutral-200">
-                    {item.argument}
-                  </div>
-                  <div className="text-xs text-neutral-400 mt-1">
-                    {item.explanation}
-                  </div>
+                  <div className="text-sm font-medium text-neutral-200">{item.argument}</div>
+                  <div className="text-xs text-neutral-400 mt-1">{item.explanation}</div>
                 </div>
               </div>
             </div>
@@ -116,9 +112,7 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
       {/* Blind Spots */}
       {report.blindSpots.length > 0 && (
         <section>
-          <h3 className="text-sm font-medium text-purple-400 mb-2">
-            盲点分析
-          </h3>
+          <h3 className="text-sm font-medium text-purple-400 mb-2">盲点分析</h3>
           <ul className="space-y-1.5">
             {report.blindSpots.map((spot, i) => (
               <li key={i} className="flex gap-2 text-sm text-neutral-300">
@@ -132,14 +126,13 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
 
       {/* Conclusion */}
       <section>
-        <h3 className="text-sm font-medium text-neutral-400 mb-2">
-          最终结论
-        </h3>
+        <h3 className="text-sm font-medium text-neutral-400 mb-2">最终结论</h3>
         <p className="text-sm text-neutral-200 whitespace-pre-wrap leading-relaxed">
           {report.conclusion}
         </p>
       </section>
 
+      <p role="status">{status}</p>
       {/* Export */}
       <div className="flex gap-3 pt-4 border-t border-neutral-800">
         <button
@@ -159,7 +152,11 @@ export function Report({ report, opinion, transcript, rounds }: ReportProps) {
   );
 }
 
-function formatAsMarkdown(report: StressTestReport): string {
+function escapeMarkdown(value: string) {
+  return value.replace(/\r\n?/g, "\n").replace(/[\\`*_{}[\]()<>#+.!|~&-]/g, "\\$&");
+}
+
+export function formatAsMarkdown(report: StressTestReport): string {
   const lines: string[] = [
     "# 观点压力测试报告",
     "",
@@ -167,21 +164,21 @@ function formatAsMarkdown(report: StressTestReport): string {
     "",
     "## 原始观点",
     "",
-    `> ${report.originalOpinion}`,
+    `> ${escapeMarkdown(report.originalOpinion).replaceAll("\n", "\n> ")}`,
     "",
     "## 核心论证（构建阶段）",
     "",
-    report.buildSummary,
+    escapeMarkdown(report.buildSummary),
     "",
     "## 核心攻击（反驳阶段）",
     "",
-    report.demolishSummary,
+    escapeMarkdown(report.demolishSummary),
     "",
     "## 存活评估",
     "",
     ...report.survivalAssessment.map(
       (item) =>
-        `- ${item.survived ? "✅" : "❌"} **${item.argument}**：${item.explanation}`
+        `- ${item.survived ? "✅" : "❌"} **${escapeMarkdown(item.argument)}**：${escapeMarkdown(item.explanation)}`,
     ),
     "",
   ];
@@ -189,12 +186,12 @@ function formatAsMarkdown(report: StressTestReport): string {
   if (report.blindSpots.length > 0) {
     lines.push("## 盲点分析", "");
     for (const spot of report.blindSpots) {
-      lines.push(`- ${spot}`);
+      lines.push(`- ${escapeMarkdown(spot)}`);
     }
     lines.push("");
   }
 
-  lines.push("## 最终结论", "", report.conclusion, "");
+  lines.push("## 最终结论", "", escapeMarkdown(report.conclusion), "");
 
   return lines.join("\n");
 }

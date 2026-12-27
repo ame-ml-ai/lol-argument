@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
-import type { TurnRequest } from "@/types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { DebateError, TurnRequest } from "@/types";
 import { parseEvent, type StreamEvent } from "@/lib/protocol";
 
 interface StreamCallbacks {
@@ -9,142 +9,151 @@ interface StreamCallbacks {
   onToken?: (content: string) => void;
   onDone?: (fullContent: string) => void;
   onError?: (code: string, message: string, retryable: boolean) => void;
+  onAbort?: () => void;
 }
 
-const RETRYABLE_CODES = new Set(["rate_limited", "timeout", "provider_error"]);
-const RETRY_DELAY = 2000;
+const retryable = new Set(["rate_limited", "timeout", "provider_error"]);
+const interrupted = { code: "provider_error", message: "连接中断，请重试。", retryable: true };
+
+export function requestHeaders(apiKey?: string): Record<string, string> {
+  return { "Content-Type": "application/json", ...(apiKey && { "X-API-Key": apiKey }) };
+}
+
+export async function responseError(response: Response): Promise<DebateError> {
+  const event = parseEvent(await response.text());
+  const retry = response.status === 429 || response.status >= 500;
+  if (event?.type === "error")
+    return { code: event.code, message: event.message, retryable: retry };
+  return {
+    code: "provider_error",
+    message: `请求失败 (HTTP ${response.status})`,
+    retryable: retry,
+  };
+}
+
+function backoff(signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 2000);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+async function readTurn(response: Response, signal: AbortSignal, callbacks: StreamCallbacks) {
+  if (!response.ok) return responseError(response);
+  if (!response.body) return interrupted;
+  const reader = response.body.getReader();
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let size = 0;
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : (lines.pop() ?? "");
+      if (buffer.length > 128_000) return interrupted;
+      for (const line of lines) {
+        if (signal.aborted) return interrupted;
+        if (!line.trim()) continue;
+        const event = parseEvent(line);
+        if (!event) return interrupted;
+        switch (event.type) {
+          case "agent_start":
+            callbacks.onStart?.(event);
+            break;
+          case "token":
+            size += event.content.length;
+            if (size > 20_000) return interrupted;
+            callbacks.onToken?.(event.content);
+            break;
+          case "agent_done":
+            return event.fullContent;
+          case "error":
+            return {
+              code: event.code,
+              message: event.message,
+              retryable: retryable.has(event.code),
+            };
+        }
+      }
+      if (done) break;
+    }
+    return interrupted;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
 
 export function useAgentStream() {
   const [isStreaming, setIsStreaming] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
-
+  const active = useRef<AbortController | null>(null);
   const abort = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
+    active.current?.abort();
+    active.current = null;
     setIsStreaming(false);
   }, []);
-
-  const streamAgentTurn = useCallback(
-    async (
-      params: TurnRequest,
-      apiKey: string | undefined,
-      callbacks: StreamCallbacks,
-      isRetry = false
-    ) => {
-      const controller = new AbortController();
-      abortRef.current = controller;
-      setIsStreaming(true);
-
-      try {
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-        };
-        if (apiKey) {
-          headers["X-API-Key"] = apiKey;
-        }
-
-        const response = await fetch("/api/debate/turn", {
-          method: "POST",
-          headers,
-          body: JSON.stringify(params),
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          const retryable =
-            response.status === 429 || response.status >= 500;
-          callbacks.onError?.(
-            response.status === 429 ? "rate_limited" : "provider_error",
-            errorText || `HTTP ${response.status}`,
-            retryable
-          );
-          setIsStreaming(false);
-          return;
-        }
-
-        if (!response.body) {
-          callbacks.onError?.("provider_error", "No response body", false);
-          setIsStreaming(false);
-          return;
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          // Keep the last incomplete line in the buffer
-          buffer = lines.pop() ?? "";
-
-          for (const line of lines) {
-            const event = parseEvent(line);
-            if (!event) continue;
-
-            switch (event.type) {
-              case "agent_start":
-                callbacks.onStart?.(event);
-                break;
-              case "token":
-                callbacks.onToken?.(event.content);
-                break;
-              case "agent_done":
-                callbacks.onDone?.(event.fullContent);
-                break;
-              case "error": {
-                const retryable = RETRYABLE_CODES.has(event.code);
-                if (retryable && !isRetry) {
-                  // Auto-retry once
-                  setIsStreaming(false);
-                  await new Promise((r) => setTimeout(r, RETRY_DELAY));
-                  return streamAgentTurn(params, apiKey, callbacks, true);
-                }
-                callbacks.onError?.(event.code, event.message, retryable);
-                break;
-              }
-            }
-          }
-        }
-
-        // Process any remaining buffer
-        if (buffer.trim()) {
-          const event = parseEvent(buffer);
-          if (event) {
-            if (event.type === "agent_done") {
-              callbacks.onDone?.(event.fullContent);
-            } else if (event.type === "error") {
-              callbacks.onError?.(
-                event.code,
-                event.message,
-                RETRYABLE_CODES.has(event.code)
-              );
-            }
-          }
-        }
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        const message =
-          err instanceof Error ? err.message : "Network error";
-        const retryable = true;
-        if (!isRetry) {
-          // Auto-retry once on network error
-          setIsStreaming(false);
-          await new Promise((r) => setTimeout(r, RETRY_DELAY));
-          return streamAgentTurn(params, apiKey, callbacks, true);
-        }
-        callbacks.onError?.("timeout", message, retryable);
-      } finally {
-        setIsStreaming(false);
-        abortRef.current = null;
-      }
+  useEffect(
+    () => () => {
+      active.current?.abort();
+      active.current = null;
     },
-    []
+    [],
   );
 
+  const streamAgentTurn = useCallback(
+    async (params: TurnRequest, apiKey: string | undefined, callbacks: StreamCallbacks) => {
+      active.current?.abort();
+      const controller = new AbortController();
+      const { signal } = controller;
+      active.current = controller;
+      setIsStreaming(true);
+      try {
+        for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
+          let result: string | DebateError;
+          try {
+            const response = await fetch("/api/debate/turn", {
+              method: "POST",
+              headers: requestHeaders(apiKey),
+              body: JSON.stringify(params),
+              signal,
+            });
+            signal.throwIfAborted();
+            result = await readTurn(response, signal, callbacks);
+          } catch {
+            result = interrupted;
+          }
+          if (signal.aborted) break;
+          if (typeof result === "string") {
+            callbacks.onDone?.(result);
+            return result;
+          }
+          if (attempt || !result.retryable) {
+            callbacks.onError?.(result.code, result.message, result.retryable);
+            return null;
+          }
+          await backoff(signal);
+        }
+        callbacks.onAbort?.();
+        return null;
+      } finally {
+        if (active.current === controller) {
+          active.current = null;
+          setIsStreaming(false);
+        }
+      }
+    },
+    [],
+  );
   return { streamAgentTurn, isStreaming, abort };
 }

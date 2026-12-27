@@ -1,38 +1,42 @@
 "use client";
 
+import { useSettings } from "@/hooks/useSettings";
+import { settingsSchema } from "@/lib/validation/requests";
 import { useState } from "react";
 import { SettingsPanel } from "./SettingsPanel";
 import { useApiKey } from "@/hooks/useApiKey";
 import type { DebateMode } from "@/types";
 
 interface InputFormProps {
+  available: boolean | undefined;
   onSubmit: (opinion: string, rounds: number, mode: DebateMode) => void;
 }
 
 const ROUND_OPTIONS = [3, 5, 7] as const;
 
-export function InputForm({ onSubmit }: InputFormProps) {
+export function InputForm({ available, onSubmit }: InputFormProps) {
   const [opinion, setOpinion] = useState("");
   const [rounds, setRounds] = useState<number>(3);
   const [mode, setMode] = useState<DebateMode>("interactive");
   const { hasKey } = useApiKey();
 
-  const canSubmit = opinion.trim().length > 0 && hasKey;
+  const { settings } = useSettings();
+  const canSubmit =
+    !!opinion.trim() && (hasKey || available) && settingsSchema.safeParse(settings).success;
 
   return (
     <div className="space-y-6">
       {/* Opinion Input */}
       <div>
         <textarea
+          maxLength={10000}
           value={opinion}
           onChange={(e) => setOpinion(e.target.value)}
           placeholder="输入你的观点、论述、或任何你认为正确的看法..."
           rows={6}
           className="w-full bg-neutral-900 border border-neutral-800 rounded-lg px-4 py-3 text-neutral-100 placeholder-neutral-600 resize-y focus:outline-none focus:border-neutral-600 text-base leading-relaxed"
         />
-        <div className="mt-1 text-right text-xs text-neutral-600">
-          {opinion.length} 字
-        </div>
+        <div className="mt-1 text-right text-xs text-neutral-600">{opinion.length} 字</div>
       </div>
 
       {/* Mode Selector */}
@@ -68,9 +72,7 @@ export function InputForm({ onSubmit }: InputFormProps) {
 
       {/* Rounds Selector */}
       <div>
-        <label className="block text-sm text-neutral-400 mb-2">
-          迭代轮数
-        </label>
+        <label className="block text-sm text-neutral-400 mb-2">迭代轮数</label>
         <div className="flex items-center gap-3">
           {ROUND_OPTIONS.map((n) => (
             <button
@@ -109,7 +111,7 @@ export function InputForm({ onSubmit }: InputFormProps) {
       </div>
 
       {/* Settings */}
-      <SettingsPanel />
+      <SettingsPanel available={available} />
 
       {/* Submit */}
       <button
@@ -124,10 +126,8 @@ export function InputForm({ onSubmit }: InputFormProps) {
         提交观点
       </button>
 
-      {!hasKey && (
-        <p className="text-center text-xs text-amber-600">
-          请先在设置中配置 API Key
-        </p>
+      {!hasKey && available === false && (
+        <p className="text-center text-xs text-amber-600">请先在设置中配置 API Key</p>
       )}
     </div>
   );

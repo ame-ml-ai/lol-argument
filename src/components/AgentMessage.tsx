@@ -23,8 +23,8 @@ export function AgentMessage({
   const isUser = agentRole === "user";
 
   const { worklog, answer } = useMemo(
-    () => (isStreaming || isUser ? { worklog: null, answer: content } : parseAgentOutput(content)),
-    [content, isStreaming, isUser]
+    () => (isUser ? { worklog: null, answer: content } : parseAgentOutput(content, isStreaming)),
+    [content, isStreaming, isUser],
   );
 
   if (isUser) {
@@ -50,7 +50,9 @@ export function AgentMessage({
   const accentColor = phase === "build" ? "text-amber-600" : "text-red-600";
 
   return (
-    <div className={`flex gap-3 p-4 rounded-lg border ${borderColor} bg-neutral-900/50 animate-message-appear`}>
+    <div
+      className={`flex gap-3 p-4 rounded-lg border ${borderColor} bg-neutral-900/50 animate-message-appear`}
+    >
       <AgentAvatar role={agentRole} isActive={isStreaming} />
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 mb-2">
@@ -68,9 +70,13 @@ export function AgentMessage({
           </details>
         )}
 
-        <div className={`text-sm text-neutral-300 whitespace-pre-wrap leading-relaxed ${isStreaming ? "animate-streaming-pulse" : ""}`}>
+        <div
+          className={`text-sm text-neutral-300 whitespace-pre-wrap leading-relaxed ${isStreaming ? "animate-streaming-pulse" : ""}`}
+        >
           {answer}
-          {isStreaming && <span className="inline-block w-1.5 h-4 bg-neutral-400 ml-0.5 animate-pulse" />}
+          {isStreaming && (
+            <span className="inline-block w-1.5 h-4 bg-neutral-400 ml-0.5 animate-pulse" />
+          )}
         </div>
       </div>
     </div>

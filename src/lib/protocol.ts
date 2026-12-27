@@ -1,79 +1,95 @@
-import type { AgentRole, Phase } from "@/types";
-
-// ============================================================
-// State Version — bump when DebateState shape changes
-// ============================================================
+import { z } from "zod";
+import type { DebateState } from "@/types";
+import { StressTestReportSchema } from "./report/schema";
+import { content, matchesPhase, mode, phase, role, round, transcript } from "./validation/requests";
 
 export const STATE_VERSION = 1;
+const code = z.enum([
+  "invalid_api_key",
+  "rate_limited",
+  "context_too_long",
+  "model_error",
+  "timeout",
+  "provider_error",
+  "invalid_request",
+  "invalid_url",
+  "unsupported_media",
+  "forbidden",
+]);
+export type ErrorCode = z.infer<typeof code>;
+const message = z.string().min(1).max(512);
+const eventSchema = z.discriminatedUnion("type", [
+  z
+    .strictObject({ type: z.literal("agent_start"), agentRole: role, round, phase })
+    .refine(matchesPhase),
+  z.strictObject({ type: z.literal("token"), content: z.string().max(20_000) }),
+  z.strictObject({ type: z.literal("agent_done"), fullContent: content }),
+  z.strictObject({ type: z.literal("error"), code, message }),
+]);
 
-// ============================================================
-// Error Codes
-// ============================================================
-
-export type ErrorCode =
-  | "invalid_api_key"
-  | "rate_limited"
-  | "context_too_long"
-  | "model_error"
-  | "timeout"
-  | "provider_error";
-
-// ============================================================
-// Stream Events (server → client, per-turn)
-// ============================================================
-
-export type StreamEvent =
-  | {
-      type: "agent_start";
-      agentRole: AgentRole;
-      round: number;
-      phase: Phase;
-    }
-  | { type: "token"; content: string }
-  | { type: "agent_done"; fullContent: string }
-  | { type: "error"; code: ErrorCode; message: string };
-
-// ============================================================
-// Serialization (newline-delimited JSON)
-// ============================================================
+export type StreamEvent = z.infer<typeof eventSchema>;
 
 export function serializeEvent(event: StreamEvent): string {
   return JSON.stringify(event) + "\n";
 }
 
 export function parseEvent(line: string): StreamEvent | null {
-  const trimmed = line.trim();
-  if (!trimmed) return null;
+  if (!line.trim() || line.length > 128_000) return null;
   try {
-    const parsed = JSON.parse(trimmed);
-    if (typeof parsed !== "object" || parsed === null || !("type" in parsed)) {
-      return null;
-    }
-    return parsed as StreamEvent;
+    return eventSchema.safeParse(JSON.parse(line)).data ?? null;
   } catch {
     return null;
   }
 }
 
-// ============================================================
-// SessionStorage helpers
-// ============================================================
-
-import type { DebateState } from "@/types";
-
-interface StoredState {
-  version: number;
-  state: DebateState;
-}
+const storedSchema = z.strictObject({
+  version: z.literal(STATE_VERSION),
+  state: z
+    .strictObject({
+      phase: z.enum([
+        "idle",
+        "ready_to_build",
+        "building",
+        "build_round_done",
+        "built",
+        "flipping",
+        "ready_to_demolish",
+        "demolishing",
+        "demolish_round_done",
+        "demolished",
+        "reporting",
+        "complete",
+      ]),
+      mode,
+      opinion: z.string().max(10_000),
+      rounds: round,
+      transcript,
+      currentRound: z.int().min(0).max(20),
+      currentAgent: role.nullable(),
+      pendingContent: z.string().max(20_000),
+      report: StressTestReportSchema.nullable(),
+      error: z.strictObject({ code, message, retryable: z.boolean() }).nullable(),
+    })
+    .refine(
+      (s) =>
+        s.currentRound <= s.rounds &&
+        (s.phase === "idle" || !!s.opinion.trim()) &&
+        (s.phase !== "complete" || !!s.report) &&
+        (!s.phase.endsWith("_round_done") || (s.currentRound > 0 && s.currentRound < s.rounds)) &&
+        s.transcript.every((m) => m.round <= s.rounds) &&
+        new Set(s.transcript.map((m) => m.id)).size === s.transcript.length,
+    ),
+});
 
 const STORAGE_KEY = "lol-argument-debate";
 
-export function saveState(state: DebateState): void {
+export function saveState(state: DebateState) {
   try {
-    const stored: StoredState = { version: STATE_VERSION, state };
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ version: STATE_VERSION, state }));
+    return true;
   } catch {
-    // sessionStorage full or unavailable — silently ignore
+    clearState();
+    return false;
   }
 }
 
@@ -81,22 +97,17 @@ export function loadState(): DebateState | null {
   try {
     const raw = sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const stored: StoredState = JSON.parse(raw);
-    if (stored.version !== STATE_VERSION) {
-      sessionStorage.removeItem(STORAGE_KEY);
-      return null;
-    }
-    return stored.state;
+    return storedSchema.parse(JSON.parse(raw)).state;
   } catch {
-    sessionStorage.removeItem(STORAGE_KEY);
+    clearState();
     return null;
   }
 }
 
-export function clearState(): void {
+export function clearState() {
   try {
     sessionStorage.removeItem(STORAGE_KEY);
   } catch {
-    // ignore
+    // Storage can be disabled.
   }
 }

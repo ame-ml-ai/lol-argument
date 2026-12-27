@@ -1,150 +1,97 @@
 import type { AgentMessage, AgentRole, Phase } from "@/types";
+import { parseAgentOutput } from "../worklog-parser";
 import { getAgent, BUILD_AGENT_ORDER, DEMOLISH_AGENT_ORDER } from "./types";
 
-/**
- * Get the ordered list of agent roles for a given phase.
- */
 export function getAgentSequence(phase: Phase): AgentRole[] {
   return phase === "build" ? [...BUILD_AGENT_ORDER] : [...DEMOLISH_AGENT_ORDER];
 }
 
-/**
- * Format an AgentMessage[] into readable transcript text with round markers
- * and agent names, for use as LLM context.
- */
-export function formatTranscript(messages: AgentMessage[]): string {
-  if (messages.length === 0) return "";
-
-  const lines: string[] = [];
-  let currentRound = 0;
-
-  for (const msg of messages) {
-    if (msg.round !== currentRound) {
-      currentRound = msg.round;
-      const phaseLabel = msg.phase === "build" ? "构建" : "反驳";
-      lines.push(`\n═══ ${phaseLabel}阶段 · 第 ${currentRound} 轮 ═══\n`);
-    }
-
-    if (msg.agentRole === "user") {
-      lines.push(`【用户反馈】:`);
-    } else {
-      const agent = getAgent(msg.agentRole);
-      lines.push(`【${agent.name}】:`);
-    }
-    lines.push(msg.content);
-    lines.push("");
+// Bound the wire payload as well as the prompt. Keep recent context from both
+// phases so late attacks cannot crowd out the final build and user feedback.
+export function contextWindow(messages: AgentMessage[]): AgentMessage[] {
+  const remaining = { build: 24_000, demolish: 24_000 };
+  const result: AgentMessage[] = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    const budget = remaining[msg.phase];
+    if (!budget) continue;
+    const answer = msg.agentRole === "user" ? msg.content : parseAgentOutput(msg.content).answer;
+    if (!answer.trim()) continue;
+    const content = answer.slice(0, Math.min(budget, 6000));
+    remaining[msg.phase] -= content.length;
+    if (content.trim()) result.push({ ...msg, content });
   }
+  return result.reverse();
+}
 
+export function formatTranscript(messages: AgentMessage[]): string {
+  const lines: string[] = [];
+  let previous: AgentMessage | undefined;
+  for (const msg of contextWindow(messages)) {
+    if (previous?.round !== msg.round || previous.phase !== msg.phase) {
+      const label = msg.phase === "build" ? "构建" : "反驳";
+      lines.push(`\n═══ ${label}阶段 · 第 ${msg.round} 轮 ═══\n`);
+    }
+    previous = msg;
+    const name = msg.agentRole === "user" ? "用户反馈" : getAgent(msg.agentRole).name;
+    lines.push(`【${name}】:`, msg.content, "");
+  }
   return lines.join("\n").trim();
 }
 
-/**
- * Extract the fortified argument from the build transcript.
- * This is the synthesizer's last message in the build phase.
- */
-export function extractFortifiedArgument(
-  transcript: AgentMessage[]
-): string | null {
-  const buildMessages = transcript.filter((m) => m.phase === "build");
-  for (let i = buildMessages.length - 1; i >= 0; i--) {
-    if (buildMessages[i].agentRole === "synthesizer") {
-      return buildMessages[i].content;
-    }
-  }
-  return null;
+function lastSynthesis(messages: AgentMessage[]) {
+  return messages.findLast((m) => m.phase === "build" && m.agentRole === "synthesizer");
 }
 
-/**
- * Build the user prompt for a single agent turn.
- */
+export function extractFortifiedArgument(messages: AgentMessage[]) {
+  const msg = lastSynthesis(messages);
+  return msg ? parseAgentOutput(msg.content).answer.slice(0, 6000) : null;
+}
+
 export function buildUserPrompt(
   opinion: string,
   transcript: AgentMessage[],
   agentRole: AgentRole,
   round: number,
   totalRounds: number,
-  phase: Phase
+  phase: Phase,
 ): string {
-  const agent = getAgent(agentRole);
-  const parts: string[] = [];
-
-  // Original opinion
-  parts.push(`## 用户的原始观点\n\n${opinion}`);
-
-  // Build phase context for demolish agents
+  const parts = [`## 用户的原始观点\n\n${opinion}`];
+  const messages = contextWindow(transcript);
   if (phase === "demolish") {
-    const buildMessages = transcript.filter((m) => m.phase === "build");
-    if (buildMessages.length > 0) {
-      parts.push(`## 构建阶段的完整讨论记录\n\n${formatTranscript(buildMessages)}`);
-    }
-
-    const fortified = extractFortifiedArgument(transcript);
-    if (fortified) {
-      parts.push(
-        `## 加固版论证（Fortified Argument）\n\n以下是构建阶段的最终加固版论证，这是你需要重点攻击的靶子：\n\n${fortified}`
-      );
-    }
+    const final = lastSynthesis(messages);
+    const build = messages.filter((m) => m.phase === "build" && m !== final);
+    if (build.length) parts.push(`## 构建阶段的讨论记录\n\n${formatTranscript(build)}`);
+    const fortified = extractFortifiedArgument(messages);
+    if (fortified)
+      parts.push(`## 加固版论证（Fortified Argument）\n\n重点攻击以下论证：\n${fortified}`);
   }
 
-  // Current phase transcript (only messages from current phase)
-  const phaseMessages = transcript.filter((m) => m.phase === phase);
-  if (phaseMessages.length > 0) {
-    const label = phase === "build" ? "构建" : "反驳";
+  const label = phase === "build" ? "构建" : "反驳";
+  const current = messages.filter((m) => m.phase === phase);
+  const history = current.filter((m) => m.round !== round || m.agentRole !== "user");
+  if (history.length) parts.push(`## ${label}阶段的已有讨论\n\n${formatTranscript(history)}`);
+  parts.push(
+    "## 当前任务",
+    `你是「${getAgent(agentRole).name}」，现在是${label}阶段的第 ${round}/${totalRounds} 轮。`,
+  );
+  const spoke = current.flatMap((m) =>
+    m.round === round && m.agentRole !== "user" ? [getAgent(m.agentRole).name] : [],
+  );
+  if (spoke.length)
+    parts.push(`本轮已经发言的智能体：${spoke.join("、")}。请在他们的基础上继续${label}论证。`);
+  const feedback = current.filter((m) => m.round === round && m.agentRole === "user");
+  if (feedback.length)
+    parts.push(`用户在本轮提供了反馈，请认真考虑：\n${feedback.map((m) => m.content).join("\n")}`);
+  if (round === totalRounds && agentRole === "synthesizer") {
     parts.push(
-      `## ${label}阶段的已有讨论\n\n${formatTranscript(phaseMessages)}`
+      "这是最后一轮，你的输出将作为「加固版论证」(Fortified Argument)。请产出一份完整、自洽、经过多轮迭代加固的最终论证。",
     );
   }
-
-  // Current turn instructions
-  const isLastRound = round === totalRounds;
-  const phaseLabel = phase === "build" ? "构建" : "反驳";
-
-  parts.push(`## 当前任务`);
-  parts.push(`你是「${agent.name}」，现在是${phaseLabel}阶段的第 ${round}/${totalRounds} 轮。`);
-
-  if (phase === "build") {
-    // Find agents who already spoke this round
-    const thisRoundMessages = phaseMessages.filter((m) => m.round === round);
-    if (thisRoundMessages.length > 0) {
-      const spoke = thisRoundMessages
-        .filter((m) => m.agentRole !== "user")
-        .map((m) => getAgent(m.agentRole as AgentRole).name);
-      const userFeedback = thisRoundMessages.filter((m) => m.agentRole === "user");
-      if (spoke.length > 0) {
-        parts.push(`本轮已经发言的智能体：${spoke.join("、")}。请在他们的基础上继续加固论证。`);
-      }
-      if (userFeedback.length > 0) {
-        parts.push(`用户在本轮提供了反馈，请认真考虑：\n${userFeedback.map((m) => m.content).join("\n")}`);
-      }
-    }
-
-    if (isLastRound && agentRole === "synthesizer") {
-      parts.push(
-        `\n⚠️ 这是最后一轮，你的输出将作为「加固版论证」(Fortified Argument)——整个构建阶段的最终成果。请产出一份完整、自洽、经过多轮迭代加固的最终论证。`
-      );
-    }
-  } else {
-    // Demolish phase
-    const thisRoundMessages = phaseMessages.filter((m) => m.round === round);
-    if (thisRoundMessages.length > 0) {
-      const spoke = thisRoundMessages
-        .filter((m) => m.agentRole !== "user")
-        .map((m) => getAgent(m.agentRole as AgentRole).name);
-      const userFeedback = thisRoundMessages.filter((m) => m.agentRole === "user");
-      if (spoke.length > 0) {
-        parts.push(`本轮已经发言的攻击者：${spoke.join("、")}。配合他们的攻击，从你的角度继续摧毁论证。`);
-      }
-      if (userFeedback.length > 0) {
-        parts.push(`用户在本轮提供了反馈，请认真考虑：\n${userFeedback.map((m) => m.content).join("\n")}`);
-      }
-    }
-
-    if (isLastRound && agentRole === "deconstructor") {
-      parts.push(
-        `\n⚠️ 这是最后一轮，你是最后一个发言者。请总结整个反驳阶段对论证造成的总体损害，评估原始论证中有多少经受住了攻击。`
-      );
-    }
+  if (round === totalRounds && agentRole === "deconstructor") {
+    parts.push(
+      "这是最后一轮，你是最后一个发言者。请总结整个反驳阶段对论证造成的总体损害，评估原始论证中有多少经受住了攻击。",
+    );
   }
-
   return parts.join("\n\n");
 }

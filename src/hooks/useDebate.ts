@@ -1,6 +1,6 @@
 "use client";
 
-import { useReducer, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import type {
   DebateState,
   DebateMode,
@@ -9,17 +9,17 @@ import type {
   Phase,
   StressTestReport,
   DebateError,
-  ReportRequest,
 } from "@/types";
-import { getAgentSequence } from "@/lib/agents/orchestrator";
+import { contextWindow, getAgentSequence } from "@/lib/agents/orchestrator";
 import { saveState, loadState, clearState } from "@/lib/protocol";
-import { useAgentStream } from "./useAgentStream";
-import { useApiKey } from "./useApiKey";
-import { useSettings } from "./useSettings";
+import { requestHeaders, responseError, useAgentStream } from "./useAgentStream";
+import { getPreferences, usePreferences } from "./preferences";
+import { StressTestReportSchema } from "@/lib/report/schema";
 
-// ============================================================
-// Reducer
-// ============================================================
+let sequence = 0;
+function messageId() {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++sequence}`;
+}
 
 type Action =
   | { type: "SUBMIT_OPINION"; opinion: string; rounds: number; mode: DebateMode }
@@ -27,9 +27,9 @@ type Action =
   | { type: "AGENT_START"; agentRole: AgentRole; round: number; phase: Phase }
   | { type: "APPEND_TOKEN"; content: string }
   | { type: "AGENT_DONE"; agentRole: AgentRole; round: number; phase: Phase; fullContent: string }
-  | { type: "ROUND_DONE"; round: number; phase: Phase }  // Interactive: pause after round
+  | { type: "ROUND_DONE"; round: number; phase: Phase } // Interactive: pause after round
   | { type: "ADD_USER_MESSAGE"; content: string; phase: Phase; round: number }
-  | { type: "CONTINUE_NEXT_ROUND" }  // User clicks "继续下一轮"
+  | { type: "CONTINUE_NEXT_ROUND" } // User clicks "继续下一轮"
   | { type: "BUILD_DONE" }
   | { type: "START_FLIP" }
   | { type: "FLIP_DONE" }
@@ -38,7 +38,6 @@ type Action =
   | { type: "START_REPORT" }
   | { type: "SET_REPORT"; report: StressTestReport }
   | { type: "SET_ERROR"; error: DebateError }
-  | { type: "CLEAR_ERROR" }
   | { type: "RESET" }
   | { type: "RESTORE"; state: DebateState };
 
@@ -84,7 +83,7 @@ export function debateReducer(state: DebateState, action: Action): DebateState {
 
     case "AGENT_DONE": {
       const msg: AgentMessage = {
-        id: `${action.phase}-${action.round}-${action.agentRole}`,
+        id: messageId(),
         agentRole: action.agentRole,
         phase: action.phase,
         round: action.round,
@@ -104,7 +103,7 @@ export function debateReducer(state: DebateState, action: Action): DebateState {
       const pausePhase = action.phase === "build" ? "build_round_done" : "demolish_round_done";
       return {
         ...state,
-        phase: pausePhase as DebateState["phase"],
+        phase: pausePhase,
         currentRound: action.round,
         currentAgent: null,
       };
@@ -112,7 +111,7 @@ export function debateReducer(state: DebateState, action: Action): DebateState {
 
     case "ADD_USER_MESSAGE": {
       const msg: AgentMessage = {
-        id: `user-${action.phase}-${action.round}-${Date.now()}`,
+        id: messageId(),
         agentRole: "user",
         phase: action.phase,
         round: action.round,
@@ -144,19 +143,15 @@ export function debateReducer(state: DebateState, action: Action): DebateState {
       return { ...state, phase: "demolished", currentAgent: null, currentRound: 0 };
 
     case "START_REPORT":
-      return { ...state, phase: "reporting" };
+      return { ...state, phase: "reporting", error: null };
 
     case "SET_REPORT":
       return { ...state, phase: "complete", report: action.report };
 
     case "SET_ERROR":
-      return { ...state, error: action.error };
-
-    case "CLEAR_ERROR":
-      return { ...state, error: null };
+      return { ...state, error: action.error, pendingContent: "", currentAgent: null };
 
     case "RESET":
-      clearState();
       return { ...initialState };
 
     case "RESTORE":
@@ -167,255 +162,229 @@ export function debateReducer(state: DebateState, action: Action): DebateState {
   }
 }
 
-// ============================================================
-// Hook
-// ============================================================
-
+// Reduce each action exactly once. Async continuations and React receive the same
+// immutable snapshot, even if the browser batches several turns into one render.
 export function useDebate() {
-  const [state, dispatch] = useReducer(debateReducer, initialState);
+  usePreferences();
   const { streamAgentTurn, isStreaming, abort } = useAgentStream();
-  const { apiKey } = useApiKey();
-  const { settings } = useSettings();
-  const abortedRef = useRef(false);
-  const resumeCheckedRef = useRef(false);
-  const stateRef = useRef(state);
-  stateRef.current = state;
-  const apiKeyRef = useRef(apiKey);
-  apiKeyRef.current = apiKey;
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  const stateRef = useRef(initialState);
+  const [state, setState] = useState(initialState);
+  const [busy, setBusy] = useState(false);
+  const [storageFailed, setStorageFailed] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Check sessionStorage on mount
+  const dispatch = useCallback((action: Action) => {
+    const next = debateReducer(stateRef.current, action);
+    stateRef.current = next;
+    setState(next);
+    if (action.type === "RESET") {
+      clearState();
+      setStorageFailed(false);
+    } else if (action.type !== "APPEND_TOKEN" && action.type !== "AGENT_START") {
+      setStorageFailed(!saveState(next));
+    }
+  }, []);
+
+  const cancel = useCallback(() => {
+    active.current?.abort();
+    active.current = null;
+    clearTimeout(timer.current);
+  }, []);
+
   useEffect(() => {
-    if (resumeCheckedRef.current) return;
-    resumeCheckedRef.current = true;
     const saved = loadState();
     if (saved && saved.phase !== "idle" && saved.phase !== "complete") {
-      dispatch({ type: "RESTORE", state: { ...saved, pendingContent: "", currentAgent: null, error: null } });
-    }
-  }, []);
-
-  // Save to sessionStorage on transcript/phase/report changes
-  useEffect(() => {
-    if (state.phase !== "idle") {
-      saveState(state);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.transcript, state.phase, state.report]);
-
-  /**
-   * Run a single round (4 agent turns) for a given phase.
-   */
-  const runRound = useCallback(
-    async (phase: Phase, opinion: string, round: number, totalRounds: number) => {
-      const agents = getAgentSequence(phase);
-
-      for (const agentRole of agents) {
-        if (abortedRef.current) return;
-
-        await new Promise<void>((resolve, reject) => {
-          const currentTranscript = stateRef.current.transcript;
-          const currentSettings = settingsRef.current;
-          const currentKey = apiKeyRef.current;
-
-          streamAgentTurn(
-            {
-              opinion,
-              transcript: currentTranscript,
-              agentRole,
-              round,
-              rounds: totalRounds,
-              phase,
-              provider: currentSettings.provider,
-              model: currentSettings.model,
-              baseURL: currentSettings.baseURL,
-              providerOptions: currentSettings.providerOptions,
-            },
-            currentKey || undefined,
-            {
-              onStart: (event) => {
-                dispatch({ type: "AGENT_START", agentRole: event.agentRole, round: event.round, phase: event.phase });
-              },
-              onToken: (content) => {
-                dispatch({ type: "APPEND_TOKEN", content });
-              },
-              onDone: (fullContent) => {
-                dispatch({ type: "AGENT_DONE", agentRole, round, phase, fullContent });
-                resolve();
-              },
-              onError: (code, message, retryable) => {
-                dispatch({ type: "SET_ERROR", error: { code, message, retryable } });
-                reject(new Error(message));
-              },
-            }
-          );
-        });
-      }
-    },
-    [streamAgentTurn]
-  );
-
-  /**
-   * Run an entire phase. In auto mode, runs all rounds. In interactive mode, runs one round then pauses.
-   */
-  const runPhase = useCallback(
-    async (phase: Phase, opinion: string, totalRounds: number, startRound: number = 1) => {
-      abortedRef.current = false;
-      const mode = stateRef.current.mode;
-
-      for (let round = startRound; round <= totalRounds; round++) {
-        if (abortedRef.current) return;
-
-        await runRound(phase, opinion, round, totalRounds);
-
-        // In interactive mode, pause after each round (except the last)
-        if (mode === "interactive" && round < totalRounds) {
-          dispatch({ type: "ROUND_DONE", round, phase });
-          return; // Exit — user will call continueNextRound to resume
-        }
-      }
-
-      // All rounds done
-      if (phase === "build") {
-        dispatch({ type: "BUILD_DONE" });
-      } else {
-        dispatch({ type: "DEMOLISH_DONE" });
-      }
-    },
-    [runRound]
-  );
-
-  // ---- Public API ----
-
-  const submitOpinion = useCallback((opinion: string, rounds: number, mode: DebateMode) => {
-    dispatch({ type: "SUBMIT_OPINION", opinion, rounds, mode });
-  }, []);
-
-  const startBuild = useCallback(async () => {
-    const s = stateRef.current;
-    dispatch({ type: "START_BUILD" });
-    try {
-      await runPhase("build", s.opinion, s.rounds);
-    } catch {
-      // Error already dispatched
-    }
-  }, [runPhase]);
-
-  const continueNextRound = useCallback(async (userMessage?: string) => {
-    const s = stateRef.current;
-    const currentPhase: Phase = s.phase === "build_round_done" ? "build" : "demolish";
-    const nextRound = s.currentRound + 1;
-
-    // Add user message if provided
-    if (userMessage?.trim()) {
       dispatch({
-        type: "ADD_USER_MESSAGE",
-        content: userMessage.trim(),
-        phase: currentPhase,
-        round: s.currentRound, // Attach to the round just completed
+        type: "RESTORE",
+        state: {
+          ...saved,
+          pendingContent: "",
+          currentAgent: null,
+          error: null,
+          phase: saved.phase === "flipping" ? "ready_to_demolish" : saved.phase,
+        },
       });
     }
+    return cancel;
+  }, [cancel, dispatch]);
 
-    dispatch({ type: "CONTINUE_NEXT_ROUND" });
+  function reset() {
+    cancel();
+    abort();
+    setBusy(false);
+    dispatch({ type: "RESET" });
+  }
 
+  async function run(action: (signal: AbortSignal) => Promise<void>) {
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true);
     try {
-      await runPhase(currentPhase, s.opinion, s.rounds, nextRound);
+      await action(controller.signal);
     } catch {
-      // Error already dispatched
-    }
-  }, [runPhase]);
-
-  const finishBuildEarly = useCallback(() => {
-    // In interactive mode, user can decide "够了" before all rounds complete
-    dispatch({ type: "BUILD_DONE" });
-  }, []);
-
-  const triggerFlip = useCallback(() => {
-    dispatch({ type: "START_FLIP" });
-    setTimeout(() => {
-      dispatch({ type: "FLIP_DONE" });
-      // Now at ready_to_demolish — user clicks "开始反驳"
-    }, 1500);
-  }, []);
-
-  const startDemolish = useCallback(async () => {
-    const s = stateRef.current;
-    dispatch({ type: "START_DEMOLISH" });
-    try {
-      await runPhase("demolish", s.opinion, s.rounds);
-      // If auto mode, auto-generate report after demolish
-      if (stateRef.current.phase === "demolished") {
-        dispatch({ type: "START_REPORT" });
-        await generateReportFromTranscript();
+      if (!controller.signal.aborted)
+        dispatch({
+          type: "SET_ERROR",
+          error: {
+            code: "provider_error",
+            message: "请求失败，请重试。",
+            retryable: true,
+          },
+        });
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setBusy(false);
       }
-    } catch {
-      // Error already dispatched
     }
-  }, [runPhase]);
+  }
 
-  const generateReportFromTranscript = useCallback(async () => {
-    const s = stateRef.current;
-    const currentKey = apiKeyRef.current;
-    const currentSettings = settingsRef.current;
+  function payload() {
+    const { settings, apiKey } = getPreferences();
+    const { opinion, mode, transcript } = stateRef.current;
+    return { apiKey, body: { ...settings, opinion, mode, transcript: contextWindow(transcript) } };
+  }
 
+  async function report(signal: AbortSignal) {
     dispatch({ type: "START_REPORT" });
-
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (currentKey) headers["X-API-Key"] = currentKey;
-
-    const body: ReportRequest = {
-      opinion: s.opinion,
-      transcript: s.transcript,
-      provider: currentSettings.provider,
-      model: currentSettings.model,
-      baseURL: currentSettings.baseURL,
-      providerOptions: currentSettings.providerOptions,
-    };
-
+    const { apiKey, body } = payload();
     const response = await fetch("/api/report", {
       method: "POST",
-      headers,
+      headers: requestHeaders(apiKey),
       body: JSON.stringify(body),
+      signal,
     });
-
     if (!response.ok) {
-      const text = await response.text();
-      dispatch({ type: "SET_ERROR", error: { code: "model_error", message: text || "Report generation failed", retryable: true } });
+      const error = await responseError(response);
+      if (!signal.aborted) dispatch({ type: "SET_ERROR", error });
       return;
     }
+    const result = StressTestReportSchema.safeParse(await response.json());
+    if (signal.aborted) return;
+    if (result.success) dispatch({ type: "SET_REPORT", report: result.data });
+    else
+      dispatch({
+        type: "SET_ERROR",
+        error: {
+          code: "model_error",
+          message: "报告格式无效，请重试。",
+          retryable: true,
+        },
+      });
+  }
 
-    const report = await response.json();
-    dispatch({ type: "SET_REPORT", report });
-  }, []);
+  async function runPhase(phase: Phase, signal: AbortSignal) {
+    const { mode, rounds } = stateRef.current;
+    const agents = getAgentSequence(phase);
+    for (let round = 1; round <= rounds; round++) {
+      const completed = stateRef.current.transcript.filter(
+        (m) => m.phase === phase && m.round === round,
+      );
+      const remaining = agents.filter((role) => !completed.some((m) => m.agentRole === role));
+      if (!remaining.length) continue;
+      for (const agentRole of remaining) {
+        const turn = { phase, round, agentRole };
+        const start = () => dispatch({ type: "AGENT_START", ...turn });
+        start();
+        const { apiKey, body } = payload();
+        const fullContent = await streamAgentTurn({ ...body, ...turn, rounds }, apiKey, {
+          onStart: start,
+          onToken: (content) => dispatch({ type: "APPEND_TOKEN", content }),
+          onError: (code, message, retryable) =>
+            dispatch({ type: "SET_ERROR", error: { code, message, retryable } }),
+        });
+        if (signal.aborted || !fullContent) return;
+        dispatch({ type: "AGENT_DONE", ...turn, fullContent });
+      }
+      if (mode === "interactive" && round < rounds) {
+        dispatch({ type: "ROUND_DONE", phase, round });
+        return;
+      }
+    }
+    dispatch({ type: phase === "build" ? "BUILD_DONE" : "DEMOLISH_DONE" });
+    if (phase === "demolish" && mode === "auto") await report(signal);
+  }
 
-  const reset = useCallback(() => {
-    abort();
-    abortedRef.current = true;
-    dispatch({ type: "RESET" });
-  }, [abort]);
+  function submitOpinion(opinion: string, rounds: number, mode: DebateMode) {
+    if (stateRef.current.phase === "idle")
+      dispatch({ type: "SUBMIT_OPINION", opinion, rounds, mode });
+  }
 
-  const clearError = useCallback(() => {
-    dispatch({ type: "CLEAR_ERROR" });
-  }, []);
+  function start(phase: Phase) {
+    return run((signal) => {
+      dispatch({ type: phase === "build" ? "START_BUILD" : "START_DEMOLISH" });
+      return runPhase(phase, signal);
+    });
+  }
 
-  const discardResume = useCallback(() => {
-    clearState();
-    dispatch({ type: "RESET" });
-  }, []);
+  function resumeDebate() {
+    switch (stateRef.current.phase) {
+      case "building":
+        return start("build");
+      case "demolishing":
+        return start("demolish");
+      case "reporting":
+        return run(report);
+    }
+  }
+
+  function feedback(phase: Phase, text?: string, next = false) {
+    if (text?.trim())
+      dispatch({
+        type: "ADD_USER_MESSAGE",
+        phase,
+        content: text.trim(),
+        round: stateRef.current.currentRound + Number(next),
+      });
+  }
+
+  function continueNextRound(text?: string) {
+    const { phase: paused } = stateRef.current;
+    if (paused !== "build_round_done" && paused !== "demolish_round_done") return;
+    const phase = paused === "build_round_done" ? "build" : "demolish";
+    return run((signal) => {
+      feedback(phase, text, true);
+      dispatch({ type: "CONTINUE_NEXT_ROUND" });
+      return runPhase(phase, signal);
+    });
+  }
+
+  function finishBuildEarly(text?: string) {
+    if (stateRef.current.phase !== "build_round_done" || active.current) return;
+    feedback("build", text);
+    dispatch({ type: "BUILD_DONE" });
+  }
+
+  function generateReportFromTranscript(text?: string) {
+    if (!["demolish_round_done", "demolished"].includes(stateRef.current.phase)) return;
+    return run((signal) => {
+      feedback("demolish", text);
+      return report(signal);
+    });
+  }
+
+  function triggerFlip() {
+    if (stateRef.current.phase !== "built" || active.current) return;
+    dispatch({ type: "START_FLIP" });
+    timer.current = setTimeout(() => dispatch({ type: "FLIP_DONE" }), 1500);
+  }
 
   return {
     state,
-    dispatch,
     submitOpinion,
-    startBuild,
     continueNextRound,
     finishBuildEarly,
     triggerFlip,
-    startDemolish,
+    startBuild: () => stateRef.current.phase === "ready_to_build" && start("build"),
+    startDemolish: () => stateRef.current.phase === "ready_to_demolish" && start("demolish"),
     generateReportFromTranscript,
+    resumeDebate,
+    retryCurrentAction: resumeDebate,
     reset,
-    clearError,
-    discardResume,
     isStreaming,
+    busy,
+    storageFailed,
   };
 }

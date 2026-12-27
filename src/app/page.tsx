@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { useServerAvailability } from "@/hooks/useServerAvailability";
 import { useDebate } from "@/hooks/useDebate";
+import { SettingsPanel } from "@/components/SettingsPanel";
 import { InputForm } from "@/components/InputForm";
 import { ConversationStream } from "@/components/ConversationStream";
 import { ProgressIndicator } from "@/components/ProgressIndicator";
@@ -20,29 +22,38 @@ export default function Home() {
     startDemolish,
     generateReportFromTranscript,
     reset,
-    clearError,
-    discardResume,
-    isStreaming,
+    retryCurrentAction,
+    resumeDebate,
+    busy,
+    storageFailed,
   } = useDebate();
 
+  const available = useServerAvailability();
   const [userInput, setUserInput] = useState("");
 
-  const buildMessages = state.transcript.filter((m) => m.phase === "build");
-  const demolishMessages = state.transcript.filter((m) => m.phase === "demolish");
+  const buildMessages = state.transcript.filter(
+    (m) => m.phase === "build" && m.agentRole !== "user",
+  );
+  const demolishMessages = state.transcript.filter(
+    (m) => m.phase === "demolish" && m.agentRole !== "user",
+  );
   const totalBuildTurns = state.rounds * 4;
   const totalDemolishTurns = state.rounds * 4;
 
   const isResuming =
-    state.phase !== "idle" &&
-    state.phase !== "complete" &&
-    state.transcript.length > 0 &&
-    !state.currentAgent &&
-    !["ready_to_build", "built", "ready_to_demolish", "demolished", "flipping", "reporting", "build_round_done", "demolish_round_done"].includes(state.phase);
+    !busy && !state.error && ["building", "demolishing", "reporting"].includes(state.phase);
 
   return (
     <main className="flex-1 flex flex-col max-w-3xl mx-auto w-full px-4 py-8">
       {/* Flip animation overlay */}
       {state.phase === "flipping" && <PhaseTransition />}
+
+      {storageFailed && <p role="status">无法保存进度，刷新页面会丢失本次辩论。</p>}
+      {busy && (
+        <button className="self-end text-sm text-neutral-400" onClick={reset}>
+          取消并重新开始
+        </button>
+      )}
 
       {/* Error display */}
       {state.error && (
@@ -59,16 +70,22 @@ export default function Home() {
               <div className="text-xs text-neutral-400 mt-1">{state.error.message}</div>
             </div>
             <div className="flex gap-2 shrink-0">
-              {state.error.retryable && (
-                <button onClick={clearError} className="px-3 py-1.5 text-xs border border-red-700 rounded text-red-400 hover:bg-red-900/30">
-                  重试
-                </button>
-              )}
-              <button onClick={reset} className="px-3 py-1.5 text-xs border border-neutral-700 rounded text-neutral-400 hover:bg-neutral-800">
+              <button
+                disabled={busy}
+                onClick={retryCurrentAction}
+                className="px-3 py-1.5 text-xs border border-red-700 rounded text-red-400 hover:bg-red-900/30"
+              >
+                重试
+              </button>
+              <button
+                onClick={reset}
+                className="px-3 py-1.5 text-xs border border-neutral-700 rounded text-neutral-400 hover:bg-neutral-800"
+              >
                 重新开始
               </button>
             </div>
           </div>
+          <SettingsPanel available={available} />
         </div>
       )}
 
@@ -81,8 +98,10 @@ export default function Home() {
               8 个 AI 智能体，先把你的观点加固到&ldquo;无懈可击&rdquo;，再把它彻底摧毁。
             </p>
           </div>
-          <InputForm onSubmit={submitOpinion} />
-          <div className="text-center mt-8 text-xs text-neutral-700">灵感来自 Andrej Karpathy · lol</div>
+          <InputForm available={available} onSubmit={submitOpinion} />
+          <div className="text-center mt-8 text-xs text-neutral-700">
+            灵感来自 Andrej Karpathy · lol
+          </div>
         </div>
       )}
 
@@ -98,6 +117,7 @@ export default function Home() {
               {state.mode === "interactive" ? "交互模式" : "自动模式"} · {state.rounds} 轮
             </div>
             <button
+              disabled={busy}
               onClick={startBuild}
               className="px-8 py-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-lg font-medium transition-all cursor-pointer"
             >
@@ -113,23 +133,36 @@ export default function Home() {
         <div className="mb-6 p-4 rounded-lg border border-neutral-800 bg-neutral-900">
           <p className="text-sm text-neutral-300 mb-3">发现未完成的辩论，是否继续？</p>
           <p className="text-xs text-neutral-500 mb-4">
-            观点：{state.opinion.slice(0, 80)}{state.opinion.length > 80 ? "..." : ""}
+            观点：{state.opinion.slice(0, 80)}
+            {state.opinion.length > 80 ? "..." : ""}
           </p>
-          <button onClick={discardResume} className="px-4 py-2 text-sm border border-neutral-700 rounded text-neutral-400 hover:bg-neutral-800">
+          <SettingsPanel available={available} />
+          <button
+            disabled={busy}
+            onClick={resumeDebate}
+            className="px-4 py-2 text-sm text-amber-400"
+          >
+            继续辩论
+          </button>
+          <button
+            onClick={reset}
+            className="px-4 py-2 text-sm border border-neutral-700 rounded text-neutral-400 hover:bg-neutral-800"
+          >
             放弃，重新开始
           </button>
         </div>
       )}
 
       {/* ===== BUILDING / BUILD_ROUND_DONE / BUILT ===== */}
-      {(state.phase === "building" || state.phase === "build_round_done" || state.phase === "built") && (
+      {(state.phase === "building" ||
+        state.phase === "build_round_done" ||
+        state.phase === "built") && (
         <div className="flex-1 flex flex-col">
           <ProgressIndicator
             phase="build"
             currentRound={state.currentRound || 1}
             totalRounds={state.rounds}
             currentAgent={state.currentAgent}
-            totalAgents={4}
             completedTurns={buildMessages.length}
             totalTurns={totalBuildTurns}
           />
@@ -151,6 +184,7 @@ export default function Home() {
                 第 {state.currentRound} 轮构建完成
               </div>
               <textarea
+                maxLength={6000}
                 value={userInput}
                 onChange={(e) => setUserInput(e.target.value)}
                 placeholder="（可选）输入你的补充、反馈或修正..."
@@ -159,6 +193,7 @@ export default function Home() {
               />
               <div className="flex gap-3">
                 <button
+                  disabled={busy}
                   onClick={() => {
                     continueNextRound(userInput || undefined);
                     setUserInput("");
@@ -168,12 +203,9 @@ export default function Home() {
                   继续第 {state.currentRound + 1} 轮
                 </button>
                 <button
+                  disabled={busy}
                   onClick={() => {
-                    if (userInput.trim()) {
-                      // Add user message before finishing
-                      // We dispatch directly since finishBuildEarly doesn't take params
-                    }
-                    finishBuildEarly();
+                    finishBuildEarly(userInput);
                     setUserInput("");
                   }}
                   className="py-2.5 px-4 rounded-lg border border-neutral-700 text-neutral-300 hover:bg-neutral-800 text-sm transition-colors"
@@ -200,6 +232,7 @@ export default function Home() {
               <br />4 个反驳方智能体已就位，准备发起无情攻击。
             </p>
             <button
+              disabled={busy}
               onClick={startDemolish}
               className="px-8 py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white text-lg font-medium transition-all cursor-pointer"
             >
@@ -210,7 +243,9 @@ export default function Home() {
       )}
 
       {/* ===== DEMOLISHING / DEMOLISH_ROUND_DONE / DEMOLISHED ===== */}
-      {(state.phase === "demolishing" || state.phase === "demolish_round_done" || state.phase === "demolished") && (
+      {(state.phase === "demolishing" ||
+        state.phase === "demolish_round_done" ||
+        state.phase === "demolished") && (
         <div className="flex-1 flex flex-col">
           {/* Collapsible build phase */}
           <details className="mb-4">
@@ -233,7 +268,6 @@ export default function Home() {
             currentRound={state.currentRound || 1}
             totalRounds={state.rounds}
             currentAgent={state.currentAgent}
-            totalAgents={4}
             completedTurns={demolishMessages.length}
             totalTurns={totalDemolishTurns}
           />
@@ -255,6 +289,7 @@ export default function Home() {
                 第 {state.currentRound} 轮反驳完成
               </div>
               <textarea
+                maxLength={6000}
                 value={userInput}
                 onChange={(e) => setUserInput(e.target.value)}
                 placeholder="（可选）输入你的反驳、补充..."
@@ -263,6 +298,7 @@ export default function Home() {
               />
               <div className="flex gap-3">
                 <button
+                  disabled={busy}
                   onClick={() => {
                     continueNextRound(userInput || undefined);
                     setUserInput("");
@@ -272,8 +308,9 @@ export default function Home() {
                   继续第 {state.currentRound + 1} 轮
                 </button>
                 <button
+                  disabled={busy}
                   onClick={() => {
-                    generateReportFromTranscript();
+                    generateReportFromTranscript(userInput);
                     setUserInput("");
                   }}
                   className="py-2.5 px-4 rounded-lg border border-neutral-700 text-neutral-300 hover:bg-neutral-800 text-sm transition-colors"
@@ -288,7 +325,8 @@ export default function Home() {
           {state.phase === "demolished" && (
             <div className="text-center py-6">
               <button
-                onClick={generateReportFromTranscript}
+                disabled={busy}
+                onClick={() => generateReportFromTranscript()}
                 className="px-6 py-2.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-medium transition-colors"
               >
                 生成压力测试报告
@@ -299,7 +337,7 @@ export default function Home() {
       )}
 
       {/* ===== REPORTING ===== */}
-      {state.phase === "reporting" && (
+      {state.phase === "reporting" && busy && (
         <div className="flex-1 flex items-center justify-center">
           <div className="text-center">
             <div className="text-4xl mb-4 animate-pulse">📊</div>
@@ -311,9 +349,17 @@ export default function Home() {
       {/* ===== COMPLETE: Report ===== */}
       {state.phase === "complete" && state.report && (
         <div className="flex-1">
-          <Report report={state.report} opinion={state.opinion} transcript={state.transcript} rounds={state.rounds} />
+          <Report
+            report={state.report}
+            opinion={state.opinion}
+            transcript={state.transcript}
+            rounds={state.rounds}
+          />
           <div className="text-center mt-8 pb-8">
-            <button onClick={reset} className="px-6 py-2.5 rounded-lg border border-neutral-700 text-neutral-300 hover:bg-neutral-800 transition-colors">
+            <button
+              onClick={reset}
+              className="px-6 py-2.5 rounded-lg border border-neutral-700 text-neutral-300 hover:bg-neutral-800 transition-colors"
+            >
               重新测试
             </button>
           </div>

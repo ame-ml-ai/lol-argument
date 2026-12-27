@@ -8,7 +8,6 @@ interface ProgressIndicatorProps {
   currentRound: number;
   totalRounds: number;
   currentAgent: AgentRole | null;
-  totalAgents: number;
   completedTurns: number;
   totalTurns: number;
 }
@@ -23,7 +22,8 @@ export function ProgressIndicator({
 }: ProgressIndicatorProps) {
   const phaseLabel = phase === "build" ? "构建阶段" : "反驳阶段";
   const agentLabel = currentAgent ? getAgent(currentAgent).name : "准备中";
-  const progress = totalTurns > 0 ? (completedTurns / totalTurns) * 100 : 0;
+  const progress =
+    totalTurns > 0 ? Math.min(100, Math.max(0, (completedTurns / totalTurns) * 100)) : 0;
   const barColor = phase === "build" ? "bg-amber-500" : "bg-red-500";
 
   return (
