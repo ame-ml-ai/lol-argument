@@ -11,7 +11,7 @@ function makeMsg(
   agentRole: AgentMessage["agentRole"],
   phase: AgentMessage["phase"],
   round: number,
-  content: string
+  content: string,
 ): AgentMessage {
   return {
     id: `${phase}-${round}-${agentRole}`,
@@ -63,9 +63,7 @@ describe("formatTranscript", () => {
   });
 
   it("labels demolish phase correctly", () => {
-    const messages: AgentMessage[] = [
-      makeMsg("skeptic", "demolish", 1, "质疑内容"),
-    ];
+    const messages: AgentMessage[] = [makeMsg("skeptic", "demolish", 1, "质疑内容")];
 
     const result = formatTranscript(messages);
     expect(result).toContain("反驳阶段 · 第 1 轮");
@@ -82,9 +80,7 @@ describe("extractFortifiedArgument", () => {
       makeMsg("synthesizer", "build", 2, "R2 synthesis - fortified"),
     ];
 
-    expect(extractFortifiedArgument(transcript)).toBe(
-      "R2 synthesis - fortified"
-    );
+    expect(extractFortifiedArgument(transcript)).toBe("R2 synthesis - fortified");
   });
 
   it("ignores demolish phase messages", () => {
@@ -97,9 +93,7 @@ describe("extractFortifiedArgument", () => {
   });
 
   it("returns null when no synthesizer messages", () => {
-    const transcript: AgentMessage[] = [
-      makeMsg("logician", "build", 1, "Logic only"),
-    ];
+    const transcript: AgentMessage[] = [makeMsg("logician", "build", 1, "Logic only")];
 
     expect(extractFortifiedArgument(transcript)).toBeNull();
   });
@@ -140,33 +134,17 @@ describe("buildUserPrompt", () => {
       makeMsg("synthesizer", "build", 1, "Fortified content"),
     ];
 
-    const prompt = buildUserPrompt(
-      opinion,
-      transcript,
-      "skeptic",
-      1,
-      3,
-      "demolish"
-    );
-    expect(prompt).toContain("构建阶段的完整讨论记录");
+    const prompt = buildUserPrompt(opinion, transcript, "skeptic", 1, 3, "demolish");
+    expect(prompt).toContain("构建阶段的讨论记录");
     expect(prompt).toContain("Build logic");
     expect(prompt).toContain("加固版论证（Fortified Argument）");
     expect(prompt).toContain("Fortified content");
   });
 
   it("lists previously spoken agents in current round", () => {
-    const transcript: AgentMessage[] = [
-      makeMsg("logician", "build", 1, "Logic done"),
-    ];
+    const transcript: AgentMessage[] = [makeMsg("logician", "build", 1, "Logic done")];
 
-    const prompt = buildUserPrompt(
-      opinion,
-      transcript,
-      "empiricist",
-      1,
-      3,
-      "build"
-    );
+    const prompt = buildUserPrompt(opinion, transcript, "empiricist", 1, 3, "build");
     expect(prompt).toContain("逻辑学家");
     expect(prompt).toContain("已经发言");
   });
@@ -179,15 +157,27 @@ describe("buildUserPrompt", () => {
   });
 
   it("marks last round for deconstructor in demolish", () => {
-    const prompt = buildUserPrompt(
-      opinion,
-      [],
-      "deconstructor",
-      3,
-      3,
-      "demolish"
-    );
+    const prompt = buildUserPrompt(opinion, [], "deconstructor", 3, 3, "demolish");
     expect(prompt).toContain("最后一轮");
     expect(prompt).toContain("总体损害");
   });
+});
+
+it("keeps both phase labels and one copy of the answer without scratchpads", () => {
+  const transcript = [
+    makeMsg("synthesizer", "build", 1, "[[WORKLOG]]hidden[[/WORKLOG]][[ANSWER]]final"),
+    makeMsg("user", "demolish", 1, "feedback"),
+  ];
+  expect(formatTranscript(transcript)).toMatch(/构建阶段[\s\S]*反驳阶段/);
+  const prompt = buildUserPrompt("x", transcript, "skeptic", 1, 2, "demolish");
+  expect(prompt.match(/final/g)).toHaveLength(1);
+  expect(prompt.match(/feedback/g)).toHaveLength(1);
+  expect(prompt).not.toContain("hidden");
+  expect(prompt).toContain("用户在本轮提供了反馈");
+});
+it("limits prompt size over twenty rounds", () => {
+  const messages = Array.from({ length: 160 }, (_, i) =>
+    makeMsg("logician", "build", (i % 20) + 1, "x".repeat(20000)),
+  );
+  expect(buildUserPrompt("x", messages, "logician", 20, 20, "build").length).toBeLessThan(26000);
 });

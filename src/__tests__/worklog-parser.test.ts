@@ -50,7 +50,7 @@ describe("parseAgentOutput", () => {
 
     const result = parseAgentOutput(raw);
     expect(result.worklog).toBeNull();
-    expect(result.answer).toBe(raw.trim());
+    expect(result.answer).toBe("内容");
   });
 
   it("handles empty worklog and answer", () => {
@@ -60,7 +60,7 @@ describe("parseAgentOutput", () => {
 [[/ANSWER]]`;
 
     const result = parseAgentOutput(raw);
-    expect(result.worklog).toBe("");
+    expect(result.worklog).toBeNull();
     expect(result.answer).toBe("");
   });
 
@@ -94,4 +94,16 @@ describe("parseAgentOutput", () => {
     expect(result.worklog).toBeNull();
     expect(result.answer).toBe("");
   });
+});
+
+it("handles truncated and repeated markers, and a quoted answer inside worklog", () => {
+  expect(parseAgentOutput("[[ANSWER]]text[[ANSWER]]")).toEqual({ worklog: null, answer: "text" });
+  expect(parseAgentOutput("[[WORKLOG]]example [[ANSWER]][[/WORKLOG]][[ANSWER]]yes").answer).toBe(
+    "yes",
+  );
+  expect(parseAgentOutput("[[WORKLOG]]notes[[/WOR", true)).toEqual({
+    worklog: "notes",
+    answer: "",
+  });
+  expect(parseAgentOutput("answer[[/ANS", true).answer).toBe("answer");
 });

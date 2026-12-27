@@ -1,5 +1,11 @@
-import { describe, it, expect } from "vitest";
+import { initialState } from "@/hooks/useDebate";
+import { message } from "./fixtures";
+
+import { describe, it, expect, vi } from "vitest";
 import {
+  saveState,
+  loadState,
+  clearState,
   serializeEvent,
   parseEvent,
   type StreamEvent,
@@ -14,9 +20,7 @@ describe("serializeEvent", () => {
       phase: "build",
     };
     const line = serializeEvent(event);
-    expect(line).toBe(
-      '{"type":"agent_start","agentRole":"logician","round":1,"phase":"build"}\n'
-    );
+    expect(line).toBe('{"type":"agent_start","agentRole":"logician","round":1,"phase":"build"}\n');
   });
 
   it("serializes token event", () => {
@@ -90,4 +94,31 @@ describe("parseEvent", () => {
     const parsed = parseEvent(serializeEvent(event));
     expect(parsed).toEqual(event);
   });
+});
+
+it("checks event payloads and rejects malformed state including duplicate IDs", () => {
+  for (const event of [
+    { type: "unknown" },
+    { type: "token", content: 12 },
+    { type: "agent_start", round: 1, phase: "build", agentRole: "skeptic" },
+    { type: "agent_done", fullContent: {} },
+    { type: "error", code: "fake", message: "x" },
+  ]) {
+    expect(parseEvent(JSON.stringify(event))).toBeNull();
+  }
+  expect(saveState(initialState)).toBe(true);
+  expect(loadState()).toEqual(initialState);
+  clearState();
+  expect(loadState()).toBeNull();
+  saveState({ ...initialState, transcript: [message, message] });
+  expect(loadState()).toBeNull();
+  for (const raw of ["invalid", '{"version":1,"state":{}}', '{"version":0}']) {
+    sessionStorage.setItem("lol-argument-debate", raw);
+    expect(loadState()).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+  }
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new Error("quota");
+  });
+  expect(saveState(initialState)).toBe(false);
 });
