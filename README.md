@@ -219,13 +219,13 @@ A structured stress test report: which arguments survived, which were destroyed,
 
 | Layer | Tech |
 |-------|------|
-| Framework | Next.js 15 (App Router) + TypeScript |
+| Framework | Next.js 16 (App Router) + TypeScript |
 | Styling | Tailwind CSS v4 |
 | LLM | Vercel AI SDK — multi-provider |
-| State | Single-page state machine, `useReducer` + `sessionStorage` |
+| State | Single-page state machine, `debateReducer` + `sessionStorage` |
 | Orchestration | Client-driven, per-agent streaming API calls |
 | Streaming | Newline-delimited JSON over ReadableStream |
-| Testing | Vitest (70 tests) |
+| Testing | Vitest + React Testing Library |
 
 <details>
 <summary><b>Architecture Details</b></summary>
@@ -240,19 +240,27 @@ A structured stress test report: which arguments survived, which were destroyed,
 
 ## Getting Started
 
+Use Node.js 24 and npm.
+
 ```bash
 git clone https://github.com/study8677/lol-argument.git
 cd lol-argument
-npm install
+npm ci
 cp .env.example .env.local   # Edit with your API key
 npm run dev                  # → http://localhost:3000
 ```
 
 Or skip `.env.local` entirely — just enter your API key in the Settings panel on the page.
 
-## Deploy
+## Configuration and deployment
 
-Currently local-only. Cloud deployment (Vercel / Cloudflare Pages) coming soon.
+- Choose the provider and URL before saving a key. The browser keeps the key in this tab’s `sessionStorage` and forwards it in `X-API-Key` to the app backend on each call. The backend sends it to the selected provider without persisting or logging it. Changing provider or URL clears the key. Re-enter any key previously stored in `localStorage`.
+- For a trusted installation, set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in `.env.local`. All visitors can spend server quotas. Leave server keys empty for public access. `GET /api/config` returns availability flags only.
+- For a custom service, set `CUSTOM_BASE_URL` and `CUSTOM_API_KEY` together and leave the browser URL empty. Any client URL override requires its own key. Use an HTTPS base URL ending before `/chat/completions`. Redirects and non-public addresses are blocked. Restrict endpoints further with comma-separated exact URLs in `ALLOWED_CUSTOM_BASE_URLS`.
+- For local Ollama or vLLM only, set `ALLOW_LOCAL_CUSTOM_BASE_URL=true` and select Custom. For example, use `http://127.0.0.1:11434/v1` and an installed model. This permits keyless HTTP on the **server’s** loopback interface. Keep it disabled on shared hosts.
+- `LLM_PROVIDER` and `LLM_MODEL` are server defaults. For server credentials only the default model is allowed unless you set a comma-separated `ALLOWED_MODELS`. Set matching browser defaults via `NEXT_PUBLIC_LLM_PROVIDER` and `NEXT_PUBLIC_LLM_MODEL`. `NEXT_PUBLIC_CUSTOM_BASE_URL` counts as a client override. Public variables are visible in the browser at build time.
+- Serve the UI and APIs on one origin. By default (`TRUST_PROXY=false`), each process ignores forwarded IP headers and all clients share a limit of 60 requests per minute and three concurrent calls. For per-IP limits, set `TRUST_PROXY=true` only when all traffic passes through a trusted proxy that preserves the public Host and scheme and overwrites both `X-Forwarded-For` and `X-Real-IP`. Use shared limits at the gateway for multiple replicas.
+- Turn and report JSON bodies are limited to 512 KiB and 1 MiB. The prompt retains up to 24,000 recent characters per phase and omits worklogs. The JSON export retains the full transcript.
 
 The app requires server-side API routes for LLM calls, so static hosting (GitHub Pages) is not supported.
 
@@ -262,7 +270,8 @@ The app requires server-side API routes for LLM calls, so static hosting (GitHub
 npm run dev        # Dev server (Turbopack)
 npm run build      # Production build
 npm run start      # Production server
-npm test           # Vitest (70 tests)
+npm test           # Vitest + React Testing Library
+npm run test:coverage  # Vitest V8
 npm run typecheck  # tsc --noEmit
 npm run lint       # ESLint
 ```

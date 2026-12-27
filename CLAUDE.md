@@ -92,14 +92,14 @@
 
 ## 技术决策（已确定）
 
-- [x] **技术栈**：Next.js 15 (App Router) + TypeScript + Tailwind CSS v4
+- [x] **技术栈**：Next.js 16 (App Router) + TypeScript + Tailwind CSS v4
 - [x] **LLM**：Vercel AI SDK (`ai` + `@ai-sdk/anthropic` + `@ai-sdk/openai`)，多 provider 支持，默认 `claude-sonnet-4-6`
 - [x] **智能体角色**：构建方 4 个（逻辑学家、实证主义者、哲学家、综合者），反驳方 4 个（怀疑论者、魔鬼代言人、现实主义者、解构者）
 - [x] **编排逻辑**：默认 3 轮，用户可选 3/5/7 轮，4 agents × N rounds per phase
-- [x] **架构**：单页状态机（全部在 `/`），无路由跳转，`useReducer` + `sessionStorage` 持久化
+- [x] **架构**：单页状态机（全部在 `/`），无路由跳转，`debateReducer` + `sessionStorage` 持久化
 - [x] **编排方式**：客户端驱动，每个 agent turn 是独立 API 调用（`/api/debate/turn`），避免 Vercel 函数超时
 - [x] **流式传输**：per-agent POST + ReadableStream，newline-delimited JSON 事件协议
-- [x] **API Key**：`X-API-Key` header 传输，优先级 UI (localStorage) > env，应用代码不持久化/打印 key
+- [x] **API Key**：`X-API-Key` header 传输，浏览器密钥仅保存在 sessionStorage，后端不持久化或记录密钥
 - [x] **报告**：Prompt-based JSON + schema validation（兼容所有 provider），评判性分析（非复述）
 - [x] **部署**：Vercel 一键部署，`maxDuration` 配置（turn: 60s, report: 120s），Hobby 兼容
 - [x] **导出**：复制为 Markdown + 下载 JSON

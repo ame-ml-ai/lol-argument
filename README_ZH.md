@@ -219,13 +219,13 @@ Prompt 层面强制反阿谀：*不留情面、不客气、直击要害。*
 
 | 层 | 技术 |
 |----|------|
-| 框架 | Next.js 15 (App Router) + TypeScript |
+| 框架 | Next.js 16 (App Router) + TypeScript |
 | 样式 | Tailwind CSS v4 |
 | LLM | Vercel AI SDK — 多 Provider |
-| 状态 | 单页状态机，`useReducer` + `sessionStorage` |
+| 状态 | 单页状态机，`debateReducer` + `sessionStorage` |
 | 编排 | 客户端驱动，每个 agent turn 独立 API 调用 |
 | 流式 | Newline-delimited JSON over ReadableStream |
-| 测试 | Vitest (70 tests) |
+| 测试 | Vitest + React Testing Library |
 
 <details>
 <summary><b>架构细节</b></summary>
@@ -240,19 +240,27 @@ Prompt 层面强制反阿谀：*不留情面、不客气、直击要害。*
 
 ## 快速上手
 
+使用 Node.js 24 和 npm。
+
 ```bash
 git clone https://github.com/study8677/lol-argument.git
 cd lol-argument
-npm install
+npm ci
 cp .env.example .env.local   # 编辑填入 API Key
 npm run dev                  # → http://localhost:3000
 ```
 
 也可以不配 `.env.local`，直接在页面设置面板中输入 API Key。
 
-## 部署
+## 配置与部署
 
-当前仅支持本地运行。云部署（Vercel / Cloudflare Pages）即将支持。
+- 先选择服务商和地址，再保存密钥。密钥保存在当前标签页的 `sessionStorage` 中，每次请求通过 `X-API-Key` 发送到应用后端，由后端转发给所选服务商。后端不保存或记录密钥。切换服务商或地址会清除密钥。旧版保存在 `localStorage` 的密钥需要重新输入。
+- 在受信任的环境中可通过 `.env.local` 设置 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`。所有访客都能消耗服务端额度，公开部署时请留空。`GET /api/config` 仅返回可用性标志。
+- 自定义服务可同时配置 `CUSTOM_BASE_URL` 和 `CUSTOM_API_KEY`，浏览器地址留空。客户端指定地址时需自行提供密钥。HTTPS 地址不含末尾的 `/chat/completions`。禁止重定向和非公网地址，可用 `ALLOWED_CUSTOM_BASE_URLS` 配置逗号分隔的完整地址白名单。
+- 仅限本地 Ollama 或 vLLM 开发时启用 `ALLOW_LOCAL_CUSTOM_BASE_URL=true`，选择 Custom，填写例如 `http://127.0.0.1:11434/v1` 和已安装的模型。该开关允许无密钥访问服务端回环地址及使用 HTTP，共享部署请关闭。
+- `LLM_PROVIDER` 和 `LLM_MODEL` 指定服务端默认配置。服务端密钥默认仅允许默认模型，可用 `ALLOWED_MODELS` 指定逗号分隔的模型白名单。用 `NEXT_PUBLIC_LLM_PROVIDER` 和 `NEXT_PUBLIC_LLM_MODEL` 同步前端默认值。`NEXT_PUBLIC_CUSTOM_BASE_URL` 视为客户端指定地址。公开变量在构建时写入前端，切勿填入密钥。
+- 页面和 API 需同源部署。默认情况下（`TRUST_PROXY=false`），服务器忽略转发的 IP 请求头，每个进程的所有客户端共享每分钟 60 次请求、最多 3 个并发请求的额度。仅当所有流量都经过可信反向代理，且代理保留外部 Host 和协议并覆盖 `X-Forwarded-For` 和 `X-Real-IP` 两个请求头时，才可设置 `TRUST_PROXY=true` 启用按 IP 限流。多实例部署需在网关统一限流。
+- 单次发言与报告请求体分别限制为 512 KiB 和 1 MiB。模型上下文每阶段最多保留最近 24,000 字符，剔除工作笔记。JSON 导出保留完整记录。
 
 ## 开发
 
@@ -260,7 +268,8 @@ npm run dev                  # → http://localhost:3000
 npm run dev        # 开发服务器 (Turbopack)
 npm run build      # 生产构建
 npm run start      # 生产服务器
-npm test           # Vitest (70 tests)
+npm test           # Vitest + React Testing Library
+npm run test:coverage  # Vitest V8
 npm run typecheck  # tsc --noEmit
 npm run lint       # ESLint
 ```
