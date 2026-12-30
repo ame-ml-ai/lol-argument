@@ -176,6 +176,7 @@ export function useDebate() {
   const { streamAgentTurn, isStreaming, abort } = useAgentStream();
   const { apiKey } = useApiKey();
   const { settings } = useSettings();
+  const autoReportRequested = useRef(false);
   const reportPending = useRef(false);
   const abortedRef = useRef(false);
   const resumeCheckedRef = useRef(false);
@@ -280,6 +281,7 @@ export function useDebate() {
       if (phase === "build") {
         dispatch({ type: "BUILD_DONE" });
       } else {
+        autoReportRequested.current = mode === "auto" && !abortedRef.current;
         dispatch({ type: "DEMOLISH_DONE" });
       }
     },
@@ -344,13 +346,6 @@ export function useDebate() {
     dispatch({ type: "START_DEMOLISH" });
     try {
       await runPhase("demolish", s.opinion, s.rounds);
-      // If auto mode, auto-generate report after demolish
-      if (stateRef.current.phase === "demolished") {
-        if (reportPending.current) return;
-    reportPending.current = true;
-    dispatch({ type: "START_REPORT" });
-        await generateReportFromTranscript();
-      }
     } catch {
       // Error already dispatched
     }
@@ -394,7 +389,15 @@ export function useDebate() {
     }
   }, []);
 
+  // Wait for React to commit the final turn before reading the transcript.
+  useEffect(() => {
+    if (state.phase !== "demolished" || !autoReportRequested.current) return;
+    autoReportRequested.current = false;
+    void generateReportFromTranscript();
+  }, [state.phase, generateReportFromTranscript]);
+
   const reset = useCallback(() => {
+    autoReportRequested.current = false;
     abort();
     abortedRef.current = true;
     dispatch({ type: "RESET" });
