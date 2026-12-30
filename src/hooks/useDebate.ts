@@ -144,13 +144,13 @@ export function debateReducer(state: DebateState, action: Action): DebateState {
       return { ...state, phase: "demolished", currentAgent: null, currentRound: 0 };
 
     case "START_REPORT":
-      return { ...state, phase: "reporting" };
+      return { ...state, phase: "reporting", error: null };
 
     case "SET_REPORT":
       return { ...state, phase: "complete", report: action.report };
 
     case "SET_ERROR":
-      return { ...state, error: action.error };
+      return { ...state, phase: state.phase === "reporting" ? "demolished" : state.phase, error: action.error };
 
     case "CLEAR_ERROR":
       return { ...state, error: null };
@@ -176,6 +176,7 @@ export function useDebate() {
   const { streamAgentTurn, isStreaming, abort } = useAgentStream();
   const { apiKey } = useApiKey();
   const { settings } = useSettings();
+  const reportPending = useRef(false);
   const abortedRef = useRef(false);
   const resumeCheckedRef = useRef(false);
   const stateRef = useRef(state);
@@ -345,7 +346,9 @@ export function useDebate() {
       await runPhase("demolish", s.opinion, s.rounds);
       // If auto mode, auto-generate report after demolish
       if (stateRef.current.phase === "demolished") {
-        dispatch({ type: "START_REPORT" });
+        if (reportPending.current) return;
+    reportPending.current = true;
+    dispatch({ type: "START_REPORT" });
         await generateReportFromTranscript();
       }
     } catch {
@@ -358,6 +361,8 @@ export function useDebate() {
     const currentKey = apiKeyRef.current;
     const currentSettings = settingsRef.current;
 
+    if (reportPending.current) return;
+    reportPending.current = true;
     dispatch({ type: "START_REPORT" });
 
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -372,20 +377,21 @@ export function useDebate() {
       providerOptions: currentSettings.providerOptions,
     };
 
-    const response = await fetch("/api/report", {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
-
-    if (!response.ok) {
-      const text = await response.text();
-      dispatch({ type: "SET_ERROR", error: { code: "model_error", message: text || "Report generation failed", retryable: true } });
-      return;
+    try {
+      const response = await fetch("/api/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error((await response.text()) || "Report generation failed");
+      const report = await response.json();
+      dispatch({ type: "SET_REPORT", report });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Report generation failed";
+      dispatch({ type: "SET_ERROR", error: { code: "model_error", message, retryable: true } });
+    } finally {
+      reportPending.current = false;
     }
-
-    const report = await response.json();
-    dispatch({ type: "SET_REPORT", report });
   }, []);
 
   const reset = useCallback(() => {
